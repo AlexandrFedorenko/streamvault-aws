@@ -1,0 +1,103 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+
+Description: >
+  Serverless API for uploading files to S3.
+  Includes a Lambda function, API Gateway and required IAM roles.
+
+# Globals
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 128
+    Runtime: nodejs18.x
+    Environment:
+      Variables:
+        BUCKET_NAME: !Ref S3UploadBucket
+
+Parameters:
+  BucketName:
+    Type: String
+    Default: aws-test-bucket-demo
+    Description: S3 bucket name for file uploads
+
+Resources:
+  # ===== S3 Bucket =====
+  S3UploadBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${BucketName}-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Project
+          Value: AWSDemo
+
+  # ===== Lambda Function =====
+  UploadFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: FileUploadFunction
+      CodeUri: src/
+      Handler: app.lambdaHandler
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref S3UploadBucket
+      Events:
+        UploadApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UploadApi
+            Path: /upload
+            Method: POST
+        CorsOptions:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UploadApi
+            Path: /upload
+            Method: OPTIONS
+
+  # ===== API Gateway =====
+  UploadApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: FileUploadAPI
+      StageName: dev
+      Cors:
+        AllowHeaders:
+          - Content-Type
+          - X-Amz-Date
+          - Authorization
+          - X-Api-Key
+          - X-Amz-Security-Token
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowOrigin: "'*'"
+
+  # ===== CloudWatch Logs =====
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${UploadFunction}'
+      RetentionInDays: 7
+
+Outputs:
+  UploadFunctionArn:
+    Description: ARN of the Lambda function
+    Value: !GetAtt UploadFunction.Arn
+
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${UploadApi}.execute-api.${AWS::Region}.amazonaws.com/dev'
+
+  S3BucketName:
+    Description: S3 bucket name
+    Value: !Ref S3UploadBucket
+
+  S3BucketArn:
+    Description: S3 bucket ARN
+    Value: !GetAtt S3UploadBucket.Arn

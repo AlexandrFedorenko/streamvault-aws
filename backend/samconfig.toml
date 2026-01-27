@@ -1,0 +1,14 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "aws-lambda-s3-upload"
+resolve_s3 = true
+s3_prefix = "aws-lambda-s3-upload"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+disable_rollback = true
+parameter_overrides = "BucketName=\"aws-test-bucket-demo\""
+image_repositories = []
+
+[default.global.parameters]
+region = "eu-west-1"

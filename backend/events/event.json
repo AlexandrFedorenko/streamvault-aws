@@ -1,0 +1,8 @@
+{
+  "body": "{\"source\":\"nextjs-client\",\"timestamp\":\"2025-01-27T10:30:00Z\",\"data\":\"SGVsbG8gV29ybGQhIFRoaXMgaXMgYSBiYXNlNjQgZW5jb2RlZCBkYXRhIQ==\",\"filename\":\"test\"}",
+  "httpMethod": "POST",
+  "path": "/upload",
+  "headers": {
+    "Content-Type": "application/json"
+  }
+}
