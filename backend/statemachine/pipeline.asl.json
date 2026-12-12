@@ -1,0 +1,117 @@
+{
+  "Comment": "StreamVault video pipeline: validate -> AI enrichment -> publish -> domain event",
+  "StartAt": "MarkProcessing",
+  "States": {
+    "MarkProcessing": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${TableName}",
+        "Key": { "PK": { "S.$": "States.Format('VIDEO#{}', $.videoId)" }, "SK": { "S": "META" } },
+        "UpdateExpression": "SET #s = :s, updatedAt = :t, executionArn = :e",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": {
+          ":s": { "S": "PROCESSING" },
+          ":t": { "S.$": "$$.State.EnteredTime" },
+          ":e": { "S.$": "$$.Execution.Id" }
+        }
+      },
+      "ResultPath": null,
+      "Next": "ValidateMedia",
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }]
+    },
+    "ValidateMedia": {
+      "Type": "Task",
+      "Resource": "${ValidateFnArn}",
+      "ResultPath": "$.media",
+      "Retry": [{ "ErrorEquals": ["States.TaskFailed"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed" }],
+      "Next": "IsMediaValid"
+    },
+    "IsMediaValid": {
+      "Type": "Choice",
+      "Choices": [{ "Variable": "$.media.valid", "BooleanEquals": true, "Next": "AiEnrichment" }],
+      "Default": "MarkRejected"
+    },
+    "AiEnrichment": {
+      "Type": "Task",
+      "Resource": "${EnrichFnArn}",
+      "ResultPath": "$.ai",
+      "TimeoutSeconds": 150,
+      "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 3, "MaxAttempts": 2, "BackoffRate": 2 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.aiError", "Next": "Publish" }],
+      "Next": "Publish"
+    },
+    "Publish": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Comment": "Writing GSI1PK puts the video into the sparse 'published' index",
+      "Parameters": {
+        "TableName": "${TableName}",
+        "Key": { "PK": { "S.$": "States.Format('VIDEO#{}', $.videoId)" }, "SK": { "S": "META" } },
+        "UpdateExpression": "SET #s = :s, GSI1PK = :pk, GSI1SK = :t, publishedAt = :t, updatedAt = :t",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": {
+          ":s": { "S": "READY" },
+          ":pk": { "S": "PUBLISHED" },
+          ":t": { "S.$": "$$.State.EnteredTime" }
+        }
+      },
+      "ResultPath": null,
+      "Next": "EmitVideoPublished"
+    },
+    "EmitVideoPublished": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::events:putEvents",
+      "Parameters": {
+        "Entries": [{
+          "EventBusName": "${EventBusName}",
+          "Source": "streamvault.pipeline",
+          "DetailType": "VideoPublished",
+          "Detail": { "videoId.$": "$.videoId" }
+        }]
+      },
+      "ResultPath": null,
+      "End": true
+    },
+    "MarkRejected": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${TableName}",
+        "Key": { "PK": { "S.$": "States.Format('VIDEO#{}', $.videoId)" }, "SK": { "S": "META" } },
+        "UpdateExpression": "SET #s = :s, failureReason = :r",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": { ":s": { "S": "REJECTED" }, ":r": { "S.$": "$.media.reason" } }
+      },
+      "ResultPath": null,
+      "Next": "Rejected"
+    },
+    "Rejected": { "Type": "Fail", "Error": "MediaRejected", "Cause": "Upload did not pass validation" },
+    "MarkFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${TableName}",
+        "Key": { "PK": { "S.$": "States.Format('VIDEO#{}', $.videoId)" }, "SK": { "S": "META" } },
+        "UpdateExpression": "SET #s = :s",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": { ":s": { "S": "FAILED" } }
+      },
+      "ResultPath": null,
+      "Next": "AlertOps"
+    },
+    "AlertOps": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertsTopicArn}",
+        "Subject": "StreamVault pipeline failure",
+        "Message.$": "States.Format('Video {} failed processing: {}', $.videoId, States.JsonToString($.error))"
+      },
+      "ResultPath": null,
+      "Next": "Failed"
+    },
+    "Failed": { "Type": "Fail", "Error": "PipelineFailed" }
+  }
+}

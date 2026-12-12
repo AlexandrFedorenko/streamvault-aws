@@ -1,0 +1,53 @@
+{
+  "_comment": "Demo films for `make seed`. Videos are rendered with ffmpeg (lavfi), covers with headless Chrome (scripts/covers.mjs). All titles and art are original.",
+  "films": [
+    {
+      "title": "Northern Veil",
+      "genre": "Nature",
+      "tagline": "The sky remembers everything.",
+      "notes": "Ribbons of aurora drift over the arctic night. A slow, meditative nature piece with no narration.",
+      "style": { "font": "'Avenir Next', 'Helvetica Neue', sans-serif", "weight": 300, "spacing": "0.32em", "case": "uppercase", "accent": "#7fffd4" },
+      "look": "aurora"
+    },
+    {
+      "title": "Golden Hour",
+      "genre": "Drama",
+      "tagline": "Some days end too beautifully.",
+      "notes": "Warm sunset light melting into violet dusk. A quiet drama about the last evening of summer.",
+      "style": { "font": "Didot, 'Bodoni 72', Georgia, serif", "weight": 400, "italic": true, "spacing": "-0.01em", "case": "none", "accent": "#ffd6a0" },
+      "look": "golden"
+    },
+    {
+      "title": "Neon Tide",
+      "genre": "Sci-Fi",
+      "tagline": "In 2089, the ocean glows back.",
+      "notes": "Liquid magenta and violet currents pulse like a living city. A synth-soaked sci-fi mood piece.",
+      "style": { "font": "Futura, 'Century Gothic', sans-serif", "weight": 700, "spacing": "0.06em", "case": "uppercase", "accent": "#ff7ac6" },
+      "look": "neon"
+    },
+    {
+      "title": "The Deep",
+      "genre": "Documentary",
+      "tagline": "Ninety percent of it, no one has seen.",
+      "notes": "Bioluminescent teal shapes rising from the dark ocean floor. A documentary about the deep sea.",
+      "style": { "font": "'DIN Condensed', 'Arial Narrow', sans-serif", "weight": 700, "spacing": "0.04em", "case": "uppercase", "accent": "#5ef2f2" },
+      "look": "ocean"
+    },
+    {
+      "title": "Embers",
+      "genre": "Adventure",
+      "tagline": "What's left after the fire is where it starts.",
+      "notes": "Glowing orange embers breathing in the dark. An adventure story told through fire and smoke.",
+      "style": { "font": "Impact, 'Haettenschweiler', sans-serif", "weight": 400, "spacing": "0.03em", "case": "uppercase", "accent": "#ffb066" },
+      "look": "ember"
+    },
+    {
+      "title": "City Lights",
+      "genre": "Music",
+      "tagline": "A love letter to the night.",
+      "notes": "Out-of-focus city lights floating through a midnight blue haze. A late-night music film.",
+      "style": { "font": "'Bodoni 72', Didot, Georgia, serif", "weight": 400, "spacing": "0.12em", "case": "uppercase", "accent": "#ffcf8a" },
+      "look": "bokeh"
+    }
+  ]
+}

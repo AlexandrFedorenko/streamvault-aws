@@ -2,102 +2,656 @@ AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 
 Description: >
-  Serverless API for uploading files to S3.
-  Includes a Lambda function, API Gateway and required IAM roles.
-
-# Globals
-Globals:
-  Function:
-    Timeout: 30
-    MemorySize: 128
-    Runtime: nodejs18.x
-    Environment:
-      Variables:
-        BUCKET_NAME: !Ref S3UploadBucket
+  StreamVault — serverless video streaming platform.
+  S3 · API Gateway · Lambda · DynamoDB (+GSI, Streams) · SQS (+DLQ) · Step Functions ·
+  EventBridge (bus + schedule) · SNS · SES · Kinesis Data Streams · Kinesis Firehose ·
+  Secrets Manager · SSM Parameter Store · KMS · CloudWatch (Logs, Alarms, Dashboard) · IAM · X-Ray
+  AI: any model through OpenRouter (default: Claude Opus 5.5)
 
 Parameters:
-  BucketName:
+  Stage:
     Type: String
-    Default: aws-test-bucket-demo
-    Description: S3 bucket name for file uploads
+    Default: local
+    AllowedValues: [local, dev, prod]
+  NodeRuntime:
+    Type: String
+    Default: nodejs22.x
+    Description: LocalStack 3.x needs nodejs20.x
+  PublicS3Endpoint:
+    Type: String
+    Default: ''
+    Description: Browser-reachable S3 endpoint for presigned URLs (LocalStack → http://localhost.localstack.cloud:4566). Empty on real AWS.
+  NotificationEmail:
+    Type: String
+    Default: viewer@streamvault.local
+    Description: Receives "new release" emails (SES) and pipeline alerts (SNS)
+  SenderEmail:
+    Type: String
+    Default: noreply@streamvault.local
+  AiModel:
+    Type: String
+    Default: anthropic/claude-opus-5.5
+    Description: OpenRouter model id (e.g. anthropic/claude-haiku-5.5 is ~40x cheaper)
+
+Conditions:
+  IsLocal: !Equals [!Ref Stage, local]
+
+Globals:
+  Function:
+    Runtime: !Ref NodeRuntime
+    Architectures: [arm64]
+    Timeout: 30
+    MemorySize: 512
+    Tracing: Active
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+        TABLE_NAME: !Ref CatalogTable
+        MEDIA_BUCKET: !Ref MediaBucket
+        PUBLIC_S3_ENDPOINT: !Ref PublicS3Endpoint
+        PARAM_PREFIX: !Sub '/streamvault/${Stage}'
+        AI_SECRET_ID: !Ref AiSecret
+        NODE_OPTIONS: --enable-source-maps
 
 Resources:
-  # ===== S3 Bucket =====
-  S3UploadBucket:
-    Type: AWS::S3::Bucket
+  # ═════════════════════════════ Security ═════════════════════════════
+  AppKey:
+    Type: AWS::KMS::Key
     Properties:
-      BucketName: !Sub '${BucketName}-${AWS::AccountId}'
-      VersioningConfiguration:
-        Status: Enabled
+      Description: StreamVault customer-managed key (secrets)
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RootAccess
+            Effect: Allow
+            Principal: { AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+
+  AppKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/streamvault-${Stage}'
+      TargetKeyId: !Ref AppKey
+
+  AiSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'streamvault/${Stage}/openrouter'
+      Description: OpenRouter API key used by the AI enrichment & search functions
+      KmsKeyId: !Ref AppKey
+      SecretString: '{"apiKey":""}'
+
+  AiModelParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/streamvault/${Stage}/ai-model'
+      Type: String
+      Value: !Ref AiModel
+
+  MaxUploadParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/streamvault/${Stage}/max-upload-mb'
+      Type: String
+      Value: '1024'
+
+  # ═════════════════════════════ Storage ═════════════════════════════
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: IngestQueuePolicy
+    Properties:
+      BucketName: !Sub 'streamvault-media-${Stage}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
-      Tags:
-        - Key: Project
-          Value: AWSDemo
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [GET, PUT, HEAD]
+            AllowedOrigins: ['*']
+            AllowedHeaders: ['*']
+            ExposedHeaders: [ETag, Content-Length, Content-Range, Accept-Ranges]
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortStaleMultipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: 's3:ObjectCreated:*'
+            Queue: !GetAtt IngestQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - { Name: prefix, Value: videos/ }
 
-  # ===== Lambda Function =====
-  UploadFunction:
-    Type: AWS::Serverless::Function
+  AnalyticsBucket:
+    Type: AWS::S3::Bucket
     Properties:
-      FunctionName: FileUploadFunction
-      CodeUri: src/
-      Handler: app.lambdaHandler
-      Policies:
-        - S3CrudPolicy:
-            BucketName: !Ref S3UploadBucket
-      Events:
-        UploadApi:
-          Type: Api
-          Properties:
-            RestApiId: !Ref UploadApi
-            Path: /upload
-            Method: POST
-        CorsOptions:
-          Type: Api
-          Properties:
-            RestApiId: !Ref UploadApi
-            Path: /upload
-            Method: OPTIONS
+      BucketName: !Sub 'streamvault-analytics-${Stage}-${AWS::AccountId}'
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveRawEvents
+            Status: Enabled
+            Prefix: raw/
+            Transitions:
+              - { StorageClass: GLACIER, TransitionInDays: 90 }
 
-  # ===== API Gateway =====
-  UploadApi:
+  WebBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'streamvault-web-${Stage}-${AWS::AccountId}'
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: 404.html
+
+  CatalogTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'streamvault-${Stage}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: PK, AttributeType: S }
+        - { AttributeName: SK, AttributeType: S }
+        - { AttributeName: GSI1PK, AttributeType: S }
+        - { AttributeName: GSI1SK, AttributeType: S }
+      KeySchema:
+        - { AttributeName: PK, KeyType: HASH }
+        - { AttributeName: SK, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1   # sparse index: only published videos carry GSI1PK
+          KeySchema:
+            - { AttributeName: GSI1PK, KeyType: HASH }
+            - { AttributeName: GSI1SK, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsLocal, false, true]
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  # ═════════════════════════════ Messaging ═════════════════════════════
+  IngestDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'streamvault-ingest-dlq-${Stage}'
+      MessageRetentionPeriod: 1209600
+
+  IngestQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'streamvault-ingest-${Stage}'
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt IngestDLQ.Arn
+        maxReceiveCount: 3
+
+  IngestQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref IngestQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: s3.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt IngestQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:aws:s3:::streamvault-media-${Stage}-${AWS::AccountId}'
+
+  AppEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub 'streamvault-${Stage}'
+
+  NewReleasesTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'streamvault-new-releases-${Stage}'
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'streamvault-alerts-${Stage}'
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref NotificationEmail }
+
+  TopicsPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref NewReleasesTopic, !Ref AlertsTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: [events.amazonaws.com, cloudwatch.amazonaws.com] }
+            Action: sns:Publish
+            Resource: '*'
+
+  VideoPublishedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'streamvault-video-published-${Stage}'
+      EventBusName: !Ref AppEventBus
+      EventPattern:
+        source: [streamvault.pipeline]
+        detail-type: [VideoPublished]
+      Targets:
+        - Id: NewReleasesTopic
+          Arn: !Ref NewReleasesTopic
+
+  # ═════════════════════════════ Analytics stream ═════════════════════════════
+  PlaybackStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: !Sub 'streamvault-playback-${Stage}'
+      ShardCount: 1
+      RetentionPeriodHours: 24
+
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: firehose.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: firehose-delivery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [kinesis:DescribeStream, kinesis:GetShardIterator, kinesis:GetRecords, kinesis:ListShards]
+                Resource: !GetAtt PlaybackStream.Arn
+              - Effect: Allow
+                Action: [s3:PutObject, s3:GetBucketLocation, s3:ListBucket, s3:AbortMultipartUpload]
+                Resource: [!GetAtt AnalyticsBucket.Arn, !Sub '${AnalyticsBucket.Arn}/*']
+
+  PlaybackArchive:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: !Sub 'streamvault-playback-archive-${Stage}'
+      DeliveryStreamType: KinesisStreamAsSource
+      KinesisStreamSourceConfiguration:
+        KinesisStreamARN: !GetAtt PlaybackStream.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt AnalyticsBucket.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+        Prefix: raw/playback/
+        ErrorOutputPrefix: errors/
+        BufferingHints: { IntervalInSeconds: 60, SizeInMBs: 5 }
+        CompressionFormat: GZIP
+
+  # ═════════════════════════════ API ═════════════════════════════
+  Api:
     Type: AWS::Serverless::Api
     Properties:
-      Name: FileUploadAPI
-      StageName: dev
+      Name: !Sub 'streamvault-api-${Stage}'
+      StageName: !Ref Stage
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingBurstLimit: 100
+          ThrottlingRateLimit: 50
       Cors:
-        AllowHeaders:
-          - Content-Type
-          - X-Amz-Date
-          - Authorization
-          - X-Api-Key
-          - X-Amz-Security-Token
-        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
         AllowOrigin: "'*'"
+        AllowHeaders: "'Content-Type,Authorization,X-Profile-Id'"
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
 
-  # ===== CloudWatch Logs =====
-  LambdaLogGroup:
+  VideosFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [api/videos.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-videos-${Stage}'
+      Description: Home catalog rows, video details, presigned stream URLs
+      CodeUri: src/
+      Handler: videos.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref CatalogTable }
+        - S3ReadPolicy: { BucketName: !Ref MediaBucket }
+      Events:
+        Catalog: { Type: Api, Properties: { RestApiId: !Ref Api, Path: /catalog, Method: GET } }
+        Video: { Type: Api, Properties: { RestApiId: !Ref Api, Path: '/videos/{id}', Method: GET } }
+
+  UploadsFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [api/uploads.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-uploads-${Stage}'
+      Description: Registers a video and returns presigned S3 PUT URLs
+      CodeUri: src/
+      Handler: uploads.handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CatalogTable }
+        - S3WritePolicy: { BucketName: !Ref MediaBucket }
+        - SSMParameterReadPolicy: { ParameterName: !Sub 'streamvault/${Stage}/*' }
+      Events:
+        Create: { Type: Api, Properties: { RestApiId: !Ref Api, Path: /uploads, Method: POST } }
+
+  SearchFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [api/search.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-search-${Stage}'
+      Description: Natural-language search over the catalog (LLM via OpenRouter)
+      CodeUri: src/
+      Handler: search.handler
+      Timeout: 60
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref CatalogTable }
+        - S3ReadPolicy: { BucketName: !Ref MediaBucket }
+        - SSMParameterReadPolicy: { ParameterName: !Sub 'streamvault/${Stage}/*' }
+        - AWSSecretsManagerGetSecretValuePolicy: { SecretArn: !Ref AiSecret }
+        - KMSDecryptPolicy: { KeyId: !Ref AppKey }
+      Events:
+        Search: { Type: Api, Properties: { RestApiId: !Ref Api, Path: /search, Method: POST } }
+
+  EventsFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [api/events.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-events-${Stage}'
+      Description: Ingests player telemetry into Kinesis
+      CodeUri: src/
+      Handler: events.handler
+      Environment:
+        Variables:
+          PLAYBACK_STREAM: !Ref PlaybackStream
+      Policies:
+        - KinesisCrudPolicy: { StreamName: !Ref PlaybackStream }
+      Events:
+        Track: { Type: Api, Properties: { RestApiId: !Ref Api, Path: /events, Method: POST } }
+
+  ProfileFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [api/me.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-profile-${Stage}'
+      Description: My List
+      CodeUri: src/
+      Handler: me.handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CatalogTable }
+      Events:
+        AddToList: { Type: Api, Properties: { RestApiId: !Ref Api, Path: '/me/list/{id}', Method: PUT } }
+        RemoveFromList: { Type: Api, Properties: { RestApiId: !Ref Api, Path: '/me/list/{id}', Method: DELETE } }
+
+  # ═════════════════════════════ Processing pipeline ═════════════════════════════
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [pipeline/ingest.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-ingest-${Stage}'
+      Description: SQS (S3 events) → starts a Step Functions execution per upload
+      CodeUri: src/
+      Handler: ingest.handler
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref VideoPipeline
+      Policies:
+        - StepFunctionsExecutionPolicy: { StateMachineName: !GetAtt VideoPipeline.Name }
+      Events:
+        Uploads:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt IngestQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  ValidateMediaFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [pipeline/validate.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-validate-${Stage}'
+      Description: Pipeline step — inspects the uploaded object
+      CodeUri: src/
+      Handler: validate.handler
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref CatalogTable }
+        - S3ReadPolicy: { BucketName: !Ref MediaBucket }
+        - SSMParameterReadPolicy: { ParameterName: !Sub 'streamvault/${Stage}/*' }
+
+  EnrichFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [pipeline/enrich.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-enrich-${Stage}'
+      Description: Pipeline step — a vision LLM looks at the poster frame and writes description, tags, genre
+      CodeUri: src/
+      Handler: enrich.handler
+      Timeout: 120
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CatalogTable }
+        - S3ReadPolicy: { BucketName: !Ref MediaBucket }
+        - SSMParameterReadPolicy: { ParameterName: !Sub 'streamvault/${Stage}/*' }
+        - AWSSecretsManagerGetSecretValuePolicy: { SecretArn: !Ref AiSecret }
+        - KMSDecryptPolicy: { KeyId: !Ref AppKey }
+
+  PipelineLogs:
     Type: AWS::Logs::LogGroup
     Properties:
-      LogGroupName: !Sub '/aws/lambda/${UploadFunction}'
-      RetentionInDays: 7
+      LogGroupName: !Sub '/aws/vendedlogs/states/streamvault-pipeline-${Stage}'
+      RetentionInDays: 14
+
+  VideoPipeline:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub 'streamvault-pipeline-${Stage}'
+      Type: STANDARD
+      DefinitionUri: statemachine/pipeline.asl.json
+      DefinitionSubstitutions:
+        TableName: !Ref CatalogTable
+        ValidateFnArn: !GetAtt ValidateMediaFunction.Arn
+        EnrichFnArn: !GetAtt EnrichFunction.Arn
+        EventBusName: !Ref AppEventBus
+        AlertsTopicArn: !Ref AlertsTopic
+      Tracing: { Enabled: true }
+      Logging:
+        Level: ERROR
+        IncludeExecutionData: false
+        Destinations:
+          - CloudWatchLogsLogGroup: { LogGroupArn: !GetAtt PipelineLogs.Arn }
+      Policies:
+        - LambdaInvokePolicy: { FunctionName: !Ref ValidateMediaFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref EnrichFunction }
+        - DynamoDBCrudPolicy: { TableName: !Ref CatalogTable }
+        - EventBridgePutEventsPolicy: { EventBusName: !Ref AppEventBus }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt AlertsTopic.TopicName }
+        - CloudWatchLogsFullAccess
+
+  # ═════════════════════════════ Consumers & jobs ═════════════════════════════
+  PlaybackConsumerFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [streams/playback.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-playback-consumer-${Stage}'
+      Description: Kinesis → view counters + "continue watching" progress in DynamoDB
+      CodeUri: src/
+      Handler: playback.handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CatalogTable }
+      Events:
+        Playback:
+          Type: Kinesis
+          Properties:
+            Stream: !GetAtt PlaybackStream.Arn
+            StartingPosition: LATEST
+            BatchSize: 100
+            MaximumBatchingWindowInSeconds: 2
+            BisectBatchOnFunctionError: true
+            MaximumRetryAttempts: 3
+
+  CatalogStreamFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [streams/catalog.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-catalog-stream-${Stage}'
+      Description: DynamoDB Streams → keeps catalog stats (counts per genre) up to date
+      CodeUri: src/
+      Handler: catalog.handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CatalogTable }
+      Events:
+        Changes:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt CatalogTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 50
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"dynamodb":{"Keys":{"SK":{"S":["META"]}}}}'
+
+  TrendingFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [jobs/trending.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-trending-${Stage}'
+      Description: Scheduled job — recomputes the Trending row
+      CodeUri: src/
+      Handler: trending.handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref CatalogTable }
+      Events:
+        Every5Minutes:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+
+  NotifyFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { Minify: true, Target: es2022, Sourcemap: true, EntryPoints: [notify/release.js] }
+    Properties:
+      FunctionName: !Sub 'streamvault-notify-${Stage}'
+      Description: SNS "new release" → HTML email via SES
+      CodeUri: src/
+      Handler: release.handler
+      Environment:
+        Variables:
+          SENDER_EMAIL: !Ref SenderEmail
+          NOTIFY_EMAIL: !Ref NotificationEmail
+      Policies:
+        - DynamoDBReadPolicy: { TableName: !Ref CatalogTable }
+        - SESCrudPolicy: { IdentityName: !Ref SenderEmail }
+      Events:
+        NewRelease:
+          Type: SNS
+          Properties:
+            Topic: !Ref NewReleasesTopic
+
+  # ═════════════════════════════ Observability ═════════════════════════════
+  IngestDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'streamvault-ingest-dlq-not-empty-${Stage}'
+      AlarmDescription: Uploads failed to start processing 3 times
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt IngestDLQ.QueueName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  PipelineFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'streamvault-pipeline-failures-${Stage}'
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions: [{ Name: StateMachineArn, Value: !Ref VideoPipeline }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'StreamVault-${Stage}'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            { "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": { "title": "API latency", "region": "${AWS::Region}", "stat": "p90",
+                "metrics": [["AWS/ApiGateway", "Latency", "ApiName", "streamvault-api-${Stage}"]] } },
+            { "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": { "title": "Pipeline executions", "region": "${AWS::Region}", "stat": "Sum",
+                "metrics": [["AWS/States", "ExecutionsSucceeded", "StateMachineArn", "${VideoPipeline}"],
+                            ["AWS/States", "ExecutionsFailed", "StateMachineArn", "${VideoPipeline}"]] } },
+            { "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": { "title": "Plays (custom metric, EMF)", "region": "${AWS::Region}", "stat": "Sum",
+                "metrics": [["StreamVault", "Plays", "Stage", "${Stage}"]] } },
+            { "type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": { "title": "Ingest queue depth", "region": "${AWS::Region}", "stat": "Maximum",
+                "metrics": [["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${IngestQueue.QueueName}"],
+                            ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${IngestDLQ.QueueName}"]] } }
+          ]
+        }
 
 Outputs:
-  UploadFunctionArn:
-    Description: ARN of the Lambda function
-    Value: !GetAtt UploadFunction.Arn
-
-  ApiEndpoint:
-    Description: API Gateway endpoint URL
-    Value: !Sub 'https://${UploadApi}.execute-api.${AWS::Region}.amazonaws.com/dev'
-
-  S3BucketName:
-    Description: S3 bucket name
-    Value: !Ref S3UploadBucket
-
-  S3BucketArn:
-    Description: S3 bucket ARN
-    Value: !GetAtt S3UploadBucket.Arn
+  ApiUrl:
+    Description: REST API base URL
+    Value: !If
+      - IsLocal
+      - !Sub 'http://${Api}.execute-api.localhost.localstack.cloud:4566/${Stage}'
+      - !Sub 'https://${Api}.execute-api.${AWS::Region}.amazonaws.com/${Stage}'
+  MediaBucketName:
+    Value: !Ref MediaBucket
+  WebBucketName:
+    Value: !Ref WebBucket
+  WebsiteUrl:
+    Value: !GetAtt WebBucket.WebsiteURL
+  TableName:
+    Value: !Ref CatalogTable
+  StateMachineArn:
+    Value: !Ref VideoPipeline
+  AiSecretArn:
+    Value: !Ref AiSecret
+  EventBusName:
+    Value: !Ref AppEventBus

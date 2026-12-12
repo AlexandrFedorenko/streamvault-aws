@@ -1,0 +1,21 @@
+# Local AWS cloud for StreamVault.
+#
+# Default image: localstack/localstack:3.4 — works without an account.
+# Newer images (2026.03+) need a free auth token:
+#   LOCALSTACK_IMAGE=localstack/localstack:latest LOCALSTACK_AUTH_TOKEN=... docker compose up -d
+services:
+  localstack:
+    container_name: streamvault-localstack
+    image: ${LOCALSTACK_IMAGE:-localstack/localstack:3.4}
+    ports:
+      - "127.0.0.1:4566:4566"            # single edge port for every AWS service
+      - "127.0.0.1:4510-4559:4510-4559"  # external service ports
+    environment:
+      - LOCALSTACK_AUTH_TOKEN=${LOCALSTACK_AUTH_TOKEN:-}
+      - DEBUG=${DEBUG:-0}
+      - AWS_DEFAULT_REGION=eu-west-1
+      - LAMBDA_RUNTIME_ENVIRONMENT_TIMEOUT=60
+      - PERSISTENCE=${PERSISTENCE:-0}
+    volumes:
+      - "${LOCALSTACK_VOLUME_DIR:-./.localstack}:/var/lib/localstack"
+      - "/var/run/docker.sock:/var/run/docker.sock"   # Lambda functions run as sibling containers

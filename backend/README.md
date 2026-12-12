@@ -1,40 +1,20 @@
-# Backend — AWS Lambda (short)
+# StreamVault backend
 
-Install dependencies:
-
-```bash
-npm install
-```
-
-Create `.env` with:
+AWS SAM application — everything is defined in [`template.yaml`](template.yaml).
 
 ```
-AWS_REGION=eu-west-1
-BUCKET_NAME=your-bucket-name
+src/
+  lib/        shared: AWS clients, DynamoDB repo, presigned URLs, AI (OpenRouter), config
+  api/        API Gateway handlers  (videos, uploads, search, events, me)
+  pipeline/   SQS ingest + Step Functions tasks (validate, enrich)
+  streams/    Kinesis + DynamoDB Streams consumers
+  jobs/       EventBridge scheduled jobs
+  notify/     SNS → SES emails
+statemachine/ Step Functions definition (ASL)
 ```
 
-Run locally:
+Each function is bundled separately with esbuild (`BuildMethod: esbuild`), so a deployment
+package contains only the code that function imports.
 
-```bash
-sam local start-api
-# API: http://localhost:3000/upload
-```
-
-Quick test (curl):
-
-```bash
-curl -X POST http://localhost:3000/upload \
-  -H "Content-Type: application/json" \
-  -d '{"source":"test","timestamp":"2025-01-27T10:30:00Z","filename":"myfile","data":"SGVsbG8="}'
-```
-
-Deploy:
-
-```bash
-sam build
-sam deploy --guided
-```
-
-Notes:
-- Keep `.env` out of the repo. The SAM template creates the S3 bucket and IAM role.
-- Check CloudWatch logs for the function on errors.
+- **Local:** `make deploy` from the repo root (LocalStack)
+- **AWS:** `npm install && npm run deploy` (uses the `dev` env in `samconfig.toml`)

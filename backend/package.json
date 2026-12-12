@@ -1,18 +1,12 @@
 {
-  "name": "aws-lambda-s3-upload",
-  "version": "1.0.0",
-  "description": "Lambda function for uploading files to S3",
-  "main": "src/app.js",
+  "name": "streamvault-backend",
+  "private": true,
+  "description": "StreamVault serverless backend (AWS SAM)",
   "scripts": {
-    "test": "jest",
-    "local": "sam local start-api",
-    "build": "sam build",
-    "deploy": "sam deploy --guided"
-  },
-  "dependencies": {
-    "@aws-sdk/client-s3": "^3.420.0"
+    "build": "sam build --parallel",
+    "deploy": "sam build && sam deploy --config-env dev"
   },
   "devDependencies": {
-    "jest": "^29.7.0"
+    "esbuild": "^0.28.2"
   }
 }

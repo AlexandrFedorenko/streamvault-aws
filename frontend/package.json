@@ -1,20 +1,20 @@
 {
-  "name": "aws-s3-upload-client",
+  "name": "streamvault-web",
   "version": "0.1.0",
   "private": true,
   "scripts": {
     "dev": "next dev -p 3001",
     "build": "next build",
-    "start": "next start",
+    "start": "npx serve out -p 3001",
     "lint": "next lint"
   },
   "dependencies": {
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0",
-    "next": "^14.0.0"
+    "next": "^15.5.29",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "eslint": "^8.50.0",
-    "eslint-config-next": "^14.0.0"
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^15.5.29"
   }
 }

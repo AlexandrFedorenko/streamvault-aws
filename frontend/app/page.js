@@ -1,163 +1,93 @@
-"use client";
+'use client';
 
-import { useState } from 'react';
-import styles from './page.module.css';
+import Link from 'next/link';
+import { useEffect, useState } from 'react';
+import { api, formatDuration, modelLabel } from '../lib/api';
+import Row from '../components/Row';
 
 export default function Home() {
-  const [file, setFile] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState(null);
+  const [data, setData] = useState(null);
   const [error, setError] = useState(null);
+  const [listed, setListed] = useState(false);
 
-  const apiEndpoint = process.env.NEXT_PUBLIC_API_ENDPOINT || 'http://localhost:3000';
+  useEffect(() => {
+    api.catalog()
+      .then((d) => { setData(d); setListed(d.featured && d.myList.includes(d.featured.id)); })
+      .catch((e) => setError(e.message));
+  }, []);
 
-  const handleFileSelect = (e) => {
-    const selectedFile = e.target.files?.[0];
-    if (selectedFile) {
-      setFile(selectedFile);
-      setError(null);
-    }
-  };
+  if (error) return <ErrorState message={error} />;
+  if (!data) return <HomeSkeleton />;
+  if (!data.total) return <EmptyState />;
 
-  const handleUpload = async () => {
-    if (!file) {
-      setError('Please select a file');
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-    setResult(null);
-
-    try {
-      const reader = new FileReader();
-      reader.onload = async (event) => {
-        const base64Data = event.target?.result?.split(',')[1];
-
-        if (!base64Data) {
-          setError('Error reading file');
-          setLoading(false);
-          return;
-        }
-
-        const payload = {
-          source: 'nextjs-client',
-          timestamp: new Date().toISOString(),
-          filename: file.name.split('.')[0],
-          data: base64Data,
-        };
-
-        try {
-          const response = await fetch(`${apiEndpoint}/upload`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(payload),
-          });
-
-          const data = await response.json();
-
-          if (response.ok && data.ok) {
-            setResult({
-              success: true,
-              bucket: data.bucket,
-              key: data.key,
-              url: data.url,
-              timestamp: data.timestamp,
-            });
-            setFile(null);
-          } else {
-            setError(data.error || 'File upload failed');
-          }
-        } catch (err) {
-          setError(`Request error: ${err.message}`);
-        }
-
-        setLoading(false);
-      };
-
-      reader.readAsDataURL(file);
-    } catch (err) {
-      setError(`Error: ${err.message}`);
-      setLoading(false);
-    }
+  const f = data.featured;
+  const toggleList = async () => {
+    setListed(!listed);
+    await api.setListed(f.id, !listed).catch(() => setListed(listed));
   };
 
   return (
-    <div className={styles.container}>
-      <div className={styles.card}>
-        <h1 className={styles.title}>🚀 AWS S3 Upload Demo</h1>
-        <p className={styles.subtitle}>
-          Upload a file → Lambda processes → saved to S3
-        </p>
-
-        <div className={styles.uploadArea}>
-          <label htmlFor="fileInput" className={styles.fileLabel}>
-            {file ? `✅ ${file.name}` : '📁 Choose file'}
-          </label>
-          <input
-            id="fileInput"
-            type="file"
-            onChange={handleFileSelect}
-            disabled={loading}
-            accept="*"
-            className={styles.input}
-          />
-        </div>
-
-        <button
-          onClick={handleUpload}
-          disabled={!file || loading}
-          className={styles.uploadBtn}
-        >
-          {loading ? '⏳ Uploading...' : '📤 Upload'}
-        </button>
-
-        {error && <div className={styles.error}>❌ {error}</div>}
-
-        {result && (
-          <div className={styles.success}>
-            <h3>✅ Success!</h3>
-            <p>
-              <strong>Bucket:</strong> {result.bucket}
-            </p>
-            <p>
-              <strong>Key:</strong> <code>{result.key}</code>
-            </p>
-            <p>
-              <strong>URL:</strong>{' '}
-              <a href={result.url} target="_blank" rel="noopener noreferrer">
-                {result.url}
-              </a>
-            </p>
-            <p>
-              <strong>Time:</strong> {new Date(result.timestamp).toLocaleString()}
-            </p>
+    <>
+      <section className="hero">
+        {(f.backdropUrl || f.posterUrl) && <img className="hero__bg" src={f.backdropUrl || f.posterUrl} alt="" />}
+        <div className="hero__shade" />
+        <div className="hero__content">
+          <p className="eyebrow">
+            {f.aiGenerated ? <span className="ai-badge">✦ Written by {modelLabel(f.aiModel)}</span> : 'Featured'}
+            {f.genre && <span>{f.genre}</span>}
+            {f.durationSec ? <span>{formatDuration(f.durationSec)}</span> : null}
+            {f.maturity && <span className="pill">{f.maturity}</span>}
+          </p>
+          <h1>{f.title}</h1>
+          {f.tagline && f.tagline !== f.title && <p className="hero__tagline">{f.tagline}</p>}
+          <p className="hero__desc">{f.description}</p>
+          <div className="hero__actions">
+            <Link href={`/watch/?id=${f.id}`} className="btn btn--primary">▶ Play</Link>
+            <button className="btn btn--ghost" onClick={toggleList}>{listed ? '✓ In My List' : '+ My List'}</button>
           </div>
-        )}
-
-        <div className={styles.info}>
-          <h3>📋 Information</h3>
-          <ul>
-            <li>
-              <strong>Frontend:</strong> Next.js (React)
-            </li>
-            <li>
-              <strong>Backend:</strong> AWS Lambda
-            </li>
-            <li>
-              <strong>Storage:</strong> Amazon S3
-            </li>
-            <li>
-              <strong>API Gateway:</strong> HTTP endpoints
-            </li>
-            <li>
-              <strong>Authentication:</strong> IAM Roles
-            </li>
-          </ul>
         </div>
+      </section>
+      <div className="rows">
+        {data.rows.map((row) => <Row key={row.id} row={row} />)}
       </div>
-    </div>
+    </>
+  );
+}
+
+function HomeSkeleton() {
+  return (
+    <>
+      <section className="hero hero--skeleton"><div className="hero__content"><div className="sk sk--title" /><div className="sk sk--line" /><div className="sk sk--line short" /></div></section>
+      <div className="rows">{[0, 1].map((i) => (
+        <section className="row" key={i}><div className="sk sk--heading" /><div className="row__track">{[0, 1, 2, 3, 4].map((j) => <div key={j} className="card sk sk--card" />)}</div></section>
+      ))}</div>
+    </>
+  );
+}
+
+function EmptyState() {
+  return (
+    <section className="empty">
+      <div className="empty__glow" />
+      <p className="eyebrow">Your vault is empty</p>
+      <h1>Upload your first video</h1>
+      <p>Files go straight to S3. A Step Functions pipeline validates them, an AI model writes the description, and the video shows up here.</p>
+      <div className="hero__actions">
+        <Link href="/upload/" className="btn btn--primary">+ Upload a video</Link>
+        <Link href="/architecture/" className="btn btn--ghost">How it works</Link>
+      </div>
+      <code className="empty__hint">or run <b>make seed</b> to load demo clips</code>
+    </section>
+  );
+}
+
+function ErrorState({ message }) {
+  return (
+    <section className="empty">
+      <p className="eyebrow">Can’t reach the API</p>
+      <h1>Is LocalStack running?</h1>
+      <p className="muted">{message}</p>
+      <code className="empty__hint">make up &amp;&amp; make deploy</code>
+    </section>
   );
 }

@@ -1,14 +1,29 @@
 version = 0.1
 
-[default.deploy.parameters]
-stack_name = "aws-lambda-s3-upload"
+# ── Real AWS:  sam build && sam deploy --config-env dev
+[dev.deploy.parameters]
+stack_name = "streamvault-dev"
 resolve_s3 = true
-s3_prefix = "aws-lambda-s3-upload"
+s3_prefix = "streamvault"
+capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
 confirm_changeset = true
-capabilities = "CAPABILITY_IAM"
-disable_rollback = true
-parameter_overrides = "BucketName=\"aws-test-bucket-demo\""
-image_repositories = []
+parameter_overrides = "Stage=dev"
 
-[default.global.parameters]
+[dev.global.parameters]
+region = "eu-west-1"
+
+# ── LocalStack:  make deploy   (sets AWS_ENDPOINT_URL)
+[local.build.parameters]
+parallel = true
+parameter_overrides = "NodeRuntime=nodejs20.x"
+
+[local.deploy.parameters]
+stack_name = "streamvault-local"
+s3_bucket = "sam-artifacts-local"
+capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
+confirm_changeset = false
+fail_on_empty_changeset = false
+parameter_overrides = "Stage=local NodeRuntime=nodejs20.x PublicS3Endpoint=http://localhost.localstack.cloud:4566"
+
+[local.global.parameters]
 region = "eu-west-1"
